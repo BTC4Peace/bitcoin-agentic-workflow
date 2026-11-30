@@ -16,7 +16,7 @@ concurrency:
 jobs:
   cleanup:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Delete review branches not used by any open PR
         env:
@@ -60,3 +60,89 @@ jobs:
           done <<< "$REVIEW_REFS"
 
           echo "Cleanup complete. Deleted ${DELETED} branch(es)."
+
+      - name: Delete mirror/pr-* branches older than retention window
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TARGET_REPO: ${{ vars.MIRROR_TARGET_REPO || 'bitcoin-v/bitcoin' }}
+          RETENTION_DAYS: ${{ vars.MIRROR_RETENTION_DAYS || '365' }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$RETENTION_DAYS" =~ ^[0-9]+$ ]] || [ "$RETENTION_DAYS" -lt 1 ]; then
+            echo "Error: invalid MIRROR_RETENTION_DAYS value '${RETENTION_DAYS}' (must be >= 1)."
+            exit 1
+          fi
+
+          if [[ ! "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "Error: invalid MIRROR_TARGET_REPO value '${TARGET_REPO}'."
+            exit 1
+          fi
+
+          # Collect mirror/pr-* branches currently backing any open PR on target repo or this repo (fail closed on API error)
+          TARGET_OPEN_REFS=$(gh api --paginate \
+            "repos/${TARGET_REPO}/pulls?state=open&per_page=100" \
+            --jq --arg src "$GITHUB_REPOSITORY" \
+              '.[] | select(.head.repo != null and (.head.repo.full_name | ascii_downcase) == ($src | ascii_downcase)) | .head.ref')
+
+          LOCAL_OPEN_REFS=$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" \
+            --jq '.[] | select(.head.repo != null and .head.repo.full_name == .base.repo.full_name) | .head.ref, .base.ref')
+
+          declare -A ACTIVE_MIRROR_REFS=()
+          while IFS= read -r REF; do
+            [ -n "$REF" ] && ACTIVE_MIRROR_REFS["$REF"]=1
+          done <<< "${TARGET_OPEN_REFS}"$'\n'"${LOCAL_OPEN_REFS}"
+
+          MIRROR_REFS=$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/git/matching-refs/heads/mirror/pr-" \
+            --jq '.[] | "\(.ref | sub("^refs/heads/"; ""))\t\(.object.sha)"')
+
+          NOW_EPOCH=$(date -u +%s)
+          CUTOFF_EPOCH=$((NOW_EPOCH - RETENTION_DAYS * 86400))
+
+          DELETED=0
+          KEPT=0
+          while IFS=$'\t' read -r BRANCH SHA; do
+            [ -z "$BRANCH" ] && continue
+
+            if [[ ! "$BRANCH" =~ ^mirror/pr-[0-9a-f]{7,40}$ ]]; then
+              echo "Skipping unexpected ref: $BRANCH"
+              continue
+            fi
+
+            if [ -n "${ACTIVE_MIRROR_REFS[$BRANCH]:-}" ]; then
+              echo "Keeping active open-PR mirror branch: $BRANCH"
+              KEPT=$((KEPT + 1))
+              continue
+            fi
+
+            if [[ ! "$SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "Skipping branch with unexpected SHA ($SHA): $BRANCH"
+              KEPT=$((KEPT + 1))
+              continue
+            fi
+
+            COMMIT_DATE=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${SHA}" --jq '.committer.date // empty')
+            if [ -z "$COMMIT_DATE" ]; then
+              echo "Warning: could not read commit date for $BRANCH ($SHA); keeping."
+              KEPT=$((KEPT + 1))
+              continue
+            fi
+
+            COMMIT_EPOCH=$(date -u -d "$COMMIT_DATE" +%s)
+            if [ "$COMMIT_EPOCH" -ge "$CUTOFF_EPOCH" ]; then
+              KEPT=$((KEPT + 1))
+              continue
+            fi
+
+            echo "Deleting expired mirror branch (commit date ${COMMIT_DATE}, > ${RETENTION_DAYS}d): $BRANCH"
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${BRANCH}"; then
+              DELETED=$((DELETED + 1))
+            else
+              echo "Warning: failed to delete mirror branch: $BRANCH"
+            fi
+          done <<< "$MIRROR_REFS"
+
+          echo "Mirror branch cleanup complete. Deleted ${DELETED} branch(es), kept ${KEPT} branch(es)."
