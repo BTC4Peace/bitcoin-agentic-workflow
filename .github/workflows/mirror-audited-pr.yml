@@ -77,10 +77,10 @@ jobs:
             PR_LIST="$INPUT_PR_NUMBER"
           else
             # Sweep open same-repo PRs labeled 'audited' and not yet labeled 'mirrored' or 'mirror-conflict' (oldest first)
-            PR_LIST=$(gh api --paginate \
+            PR_LIST=$(gh api --paginate --slurp \
               "repos/${SOURCE_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100" \
-              --jq --arg src "$SOURCE_REPO" --argjson cap "$MAX_MIRRORS_PER_RUN" '
-                [ .[]
+              | jq -r --arg src "$SOURCE_REPO" --argjson cap "$MAX_MIRRORS_PER_RUN" '
+                [ (add // [])[]
                   | select(.head.repo != null and (.head.repo.full_name | ascii_downcase) == ($src | ascii_downcase))
                   | select(([.labels[].name | ascii_downcase] | index("audited")) != null)
                   | select(([.labels[].name | ascii_downcase] | index("mirrored")) == null)

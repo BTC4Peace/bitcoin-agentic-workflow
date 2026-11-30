@@ -81,10 +81,10 @@ jobs:
           fi
 
           # Collect mirror/pr-* branches currently backing any open PR on target repo or this repo (fail closed on API error)
-          TARGET_OPEN_REFS=$(gh api --paginate \
+          TARGET_OPEN_REFS=$(gh api --paginate --slurp \
             "repos/${TARGET_REPO}/pulls?state=open&per_page=100" \
-            --jq --arg src "$GITHUB_REPOSITORY" \
-              '.[] | select(.head.repo != null and (.head.repo.full_name | ascii_downcase) == ($src | ascii_downcase)) | .head.ref')
+            | jq -r --arg src "$GITHUB_REPOSITORY" \
+              '(add // [])[] | select(.head.repo != null and (.head.repo.full_name | ascii_downcase) == ($src | ascii_downcase)) | .head.ref')
 
           LOCAL_OPEN_REFS=$(gh api --paginate \
             "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" \
