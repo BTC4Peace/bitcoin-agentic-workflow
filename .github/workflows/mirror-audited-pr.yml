@@ -1,8 +1,9 @@
 name: Mirror Audited PR to Target Repository
 
 on:
-  schedule:
-    - cron: '45 * * * *'
+  # Disabled while local bitcoin-review-bot sync-upstream publishes directly to target_repo.
+  # schedule:
+  #   - cron: '45 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:

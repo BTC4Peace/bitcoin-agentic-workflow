@@ -1,8 +1,9 @@
 name: Create Review PRs for Bitcoin Core Merges
 
 on:
-  schedule:
-    - cron: '*/30 * * * *'
+  # Disabled while local bitcoin-review-bot sync-upstream handles direct upstream sync.
+  # schedule:
+  #   - cron: '*/30 * * * *'
   workflow_dispatch:
     inputs:
       rewind_merges:
