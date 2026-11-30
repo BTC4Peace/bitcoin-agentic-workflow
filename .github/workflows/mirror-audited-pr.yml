@@ -1,13 +1,14 @@
 name: Mirror Audited PR to Target Repository
 
 on:
-  pull_request:
-    types: [labeled]
+  schedule:
+    - cron: '45 * * * *'
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'Staging PR number in this repository to mirror (must have the audited label)'
-        required: true
+        description: 'Optional: single staging PR number to mirror (leave blank to sweep all unmirrored audited PRs)'
+        required: false
+        default: ''
         type: string
       target_repo:
         description: 'Target owner/repo (defaults to vars.MIRROR_TARGET_REPO or bitcoin-v/bitcoin)'
@@ -31,39 +32,25 @@ concurrency:
 
 jobs:
   mirror:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (
-        vars.MIRROR_ENABLED == 'true' &&
-        github.event.label.name == 'audited' &&
-        github.event.pull_request.head.repo.full_name == github.repository
-      )
+    if: github.event_name == 'workflow_dispatch' || vars.MIRROR_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Resolve target repository and validate inputs
+      - name: Resolve target repository and pending audited PRs
         id: target
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PR_NUMBER: ${{ inputs.pr_number }}
-          EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
           INPUT_TARGET_REPO: ${{ inputs.target_repo }}
           VAR_TARGET_REPO: ${{ vars.MIRROR_TARGET_REPO }}
           INPUT_TARGET_BASE: ${{ inputs.target_base }}
           VAR_TARGET_BASE: ${{ vars.MIRROR_TARGET_BASE }}
           APP_CLIENT_ID: ${{ vars.MIRROR_APP_CLIENT_ID || vars.MIRROR_APP_ID }}
+          MAX_MIRRORS_PER_RUN: 10
         run: |
           set -euo pipefail
-
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            PR_NUM="$INPUT_PR_NUMBER"
-          else
-            PR_NUM="$EVENT_PR_NUMBER"
-          fi
-          if [[ ! "$PR_NUM" =~ ^[0-9]+$ ]] || [ "$PR_NUM" -le 0 ]; then
-            echo "Error: invalid PR number '$PR_NUM'."
-            exit 1
-          fi
 
           TARGET_REPO="${INPUT_TARGET_REPO:-${VAR_TARGET_REPO:-bitcoin-v/bitcoin}}"
           if [[ ! "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
@@ -82,18 +69,47 @@ jobs:
             exit 1
           fi
 
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_PR_NUMBER" ]; then
+            if [[ ! "$INPUT_PR_NUMBER" =~ ^[0-9]+$ ]] || [ "$INPUT_PR_NUMBER" -le 0 ]; then
+              echo "Error: invalid PR number '$INPUT_PR_NUMBER'."
+              exit 1
+            fi
+            PR_LIST="$INPUT_PR_NUMBER"
+          else
+            # Sweep open same-repo PRs labeled 'audited' and not yet labeled 'mirrored' or 'mirror-conflict' (oldest first)
+            PR_LIST=$(gh api --paginate \
+              "repos/${SOURCE_REPO}/pulls?state=open&sort=created&direction=asc&per_page=100" \
+              --jq --arg src "$SOURCE_REPO" --argjson cap "$MAX_MIRRORS_PER_RUN" '
+                [ .[]
+                  | select(.head.repo != null and (.head.repo.full_name | ascii_downcase) == ($src | ascii_downcase))
+                  | select(([.labels[].name | ascii_downcase] | index("audited")) != null)
+                  | select(([.labels[].name | ascii_downcase] | index("mirrored")) == null)
+                  | select(([.labels[].name | ascii_downcase] | index("mirror-conflict")) == null)
+                  | .number
+                ] | .[0:$cap] | map(tostring) | join(" ")')
+          fi
+
           TARGET_OWNER="${TARGET_REPO%%/*}"
           TARGET_NAME="${TARGET_REPO#*/}"
-          {
-            echo "pr_number=${PR_NUM}"
-            echo "repo=${TARGET_REPO}"
-            echo "owner=${TARGET_OWNER}"
-            echo "name=${TARGET_NAME}"
-            echo "base=${TARGET_BASE}"
-          } >> "$GITHUB_OUTPUT"
+
+          if [ -z "$PR_LIST" ]; then
+            echo "No unmirrored audited PRs pending."
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Pending PR(s) to mirror to ${TARGET_REPO}:${TARGET_BASE}: ${PR_LIST}"
+            {
+              echo "has_work=true"
+              echo "pr_numbers=${PR_LIST}"
+              echo "repo=${TARGET_REPO}"
+              echo "owner=${TARGET_OWNER}"
+              echo "name=${TARGET_NAME}"
+              echo "base=${TARGET_BASE}"
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Mint GitHub App installation token for target repository
         id: app_token
+        if: steps.target.outputs.has_work == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.MIRROR_APP_CLIENT_ID || vars.MIRROR_APP_ID }}
@@ -104,66 +120,23 @@ jobs:
           permission-issues: write
 
       - name: Checkout staging repository
+        if: steps.target.outputs.has_work == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Cherry-pick audited merge and mirror PR to target repository
+      - name: Cherry-pick audited merges and mirror PRs to target repository
+        if: steps.target.outputs.has_work == 'true'
         env:
           SOURCE_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_GH_TOKEN: ${{ steps.app_token.outputs.token }}
           SOURCE_REPO: ${{ github.repository }}
           SOURCE_OWNER: ${{ github.repository_owner }}
-          PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+          PR_NUMBERS: ${{ steps.target.outputs.pr_numbers }}
           TARGET_REPO: ${{ steps.target.outputs.repo }}
           TARGET_BASE: ${{ steps.target.outputs.base }}
         run: |
           set -euo pipefail
-
-          # 1. Load staging PR metadata and enforce safety guards
-          PR_JSON=$(GH_TOKEN="$SOURCE_GH_TOKEN" gh api "repos/${SOURCE_REPO}/pulls/${PR_NUMBER}")
-
-          HEAD_REPO_FULL=$(printf '%s\n' "$PR_JSON" | jq -r '.head.repo.full_name // empty')
-          if [ "$HEAD_REPO_FULL" != "$SOURCE_REPO" ]; then
-            echo "Refusing cross-repository PR #${PR_NUMBER} (head repo: '${HEAD_REPO_FULL}')."
-            exit 1
-          fi
-
-          HAS_AUDITED=$(printf '%s\n' "$PR_JSON" | jq -r '[.labels[].name] | index("audited") != null')
-          if [ "$HAS_AUDITED" != "true" ]; then
-            echo "PR #${PR_NUMBER} does not have the 'audited' label; skipping."
-            exit 0
-          fi
-
-          BASE_SHA=$(printf '%s\n' "$PR_JSON" | jq -r '.base.sha')
-          HEAD_SHA=$(printf '%s\n' "$PR_JSON" | jq -r '.head.sha')
-          if [[ ! "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || [[ ! "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "Error: invalid base/head SHA ('${BASE_SHA}' / '${HEAD_SHA}')."
-            exit 1
-          fi
-
-          SHORT_SHA="${HEAD_SHA:0:12}"
-          MIRROR_BRANCH="mirror/pr-${SHORT_SHA}"
-          PR_TITLE=$(printf '%s\n' "$PR_JSON" | jq -r '.title')
-          PR_BODY=$(printf '%s\n' "$PR_JSON" | jq -r '.body // ""')
-          STAGING_URL=$(printf '%s\n' "$PR_JSON" | jq -r '.html_url')
-
-          # 2. Idempotency check: skip if target repo already has a PR for this mirror branch
-          EXISTING_URL=$(GH_TOKEN="$TARGET_GH_TOKEN" gh api \
-            "repos/${TARGET_REPO}/pulls?state=all&head=${SOURCE_OWNER}:${MIRROR_BRANCH}&per_page=10" \
-            --jq '.[0].html_url // empty')
-          if [ -n "$EXISTING_URL" ]; then
-            echo "Mirrored PR already exists on ${TARGET_REPO}: ${EXISTING_URL}"
-            exit 0
-          fi
-
-          # 3. Extract the latest verified audit comment from the staging PR
-          AUDIT_COMMENT=$(GH_TOKEN="$SOURCE_GH_TOKEN" gh api --paginate \
-            "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
-            --jq '[.[]
-              | select(.author_association == "OWNER" or .author_association == "COLLABORATOR" or .user.type == "Bot")
-              | select((.body // "") | (contains("📊 Token Usage & Review Stats") or contains("Post-Merge Audit")))
-            ] | last | .body // empty')
 
           ensure_label() {
             local tok="$1"
@@ -187,151 +160,227 @@ jobs:
             fi
           }
 
-          # 4. Fetch target base branch and prepare a Verified mirror branch
-          git fetch origin "$BASE_SHA" "$HEAD_SHA"
-          git fetch "https://github.com/${TARGET_REPO}.git" "refs/heads/${TARGET_BASE}:refs/remotes/target/${TARGET_BASE}"
+          mark_staging_mirrored() {
+            local pr_num="$1"
+            local mirrored_label=""
+            mirrored_label=$(jq -nc '{name: "mirrored", color: "0e8a16", description: "Audited PR mirrored to target repository"}')
+            ensure_label "$SOURCE_GH_TOKEN" "$SOURCE_REPO" "$mirrored_label" || true
+            jq -nc '{labels: ["mirrored"]}' \
+              | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${pr_num}/labels" --input - >/dev/null || true
+          }
 
+          git fetch "https://github.com/${TARGET_REPO}.git" "refs/heads/${TARGET_BASE}:refs/remotes/target/${TARGET_BASE}"
           TARGET_BASE_SHA=$(git rev-parse "refs/remotes/target/${TARGET_BASE}")
 
-          if [ "$TARGET_BASE_SHA" = "$BASE_SHA" ]; then
-            # Fast path: target base matches upstream parent; preserve original commit & upstream PGP signature
-            git push --force origin "${HEAD_SHA}:refs/heads/${MIRROR_BRANCH}"
-            echo "Fast path: preserved original commit ${SHORT_SHA} (matches ${TARGET_REPO}:${TARGET_BASE})."
-          else
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            git checkout -B "$MIRROR_BRANCH" "refs/remotes/target/${TARGET_BASE}"
+          mirror_one_pr() {
+            local PR_NUMBER="$1"
+            echo "=== Processing staging PR #${PR_NUMBER} ==="
 
-            PARENTS=$(git rev-list --parents -n 1 "$HEAD_SHA")
-            PARENT_COUNT=$(printf '%s\n' "$PARENTS" | awk '{print NF - 1}')
+            # 1. Load staging PR metadata and enforce safety guards
+            local PR_JSON=""
+            PR_JSON=$(GH_TOKEN="$SOURCE_GH_TOKEN" gh api "repos/${SOURCE_REPO}/pulls/${PR_NUMBER}")
 
-            CHERRY_STATUS="ok"
-            if [ "$PARENT_COUNT" -ge 2 ]; then
-              if ! git cherry-pick -m 1 "$HEAD_SHA"; then
-                if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
-                  CHERRY_STATUS="empty"
-                else
-                  CHERRY_STATUS="conflict"
-                fi
-              fi
+            local HEAD_REPO_FULL=""
+            HEAD_REPO_FULL=$(printf '%s\n' "$PR_JSON" | jq -r '.head.repo.full_name // empty')
+            if [ "$HEAD_REPO_FULL" != "$SOURCE_REPO" ]; then
+              echo "Refusing cross-repository PR #${PR_NUMBER} (head repo: '${HEAD_REPO_FULL}')."
+              return 0
+            fi
+
+            local HAS_AUDITED=""
+            HAS_AUDITED=$(printf '%s\n' "$PR_JSON" | jq -r '[.labels[].name] | index("audited") != null')
+            if [ "$HAS_AUDITED" != "true" ]; then
+              echo "PR #${PR_NUMBER} does not have the 'audited' label; skipping."
+              return 0
+            fi
+
+            local BASE_SHA="" HEAD_SHA=""
+            BASE_SHA=$(printf '%s\n' "$PR_JSON" | jq -r '.base.sha')
+            HEAD_SHA=$(printf '%s\n' "$PR_JSON" | jq -r '.head.sha')
+            if [[ ! "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || [[ ! "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "Error: invalid base/head SHA ('${BASE_SHA}' / '${HEAD_SHA}')."
+              return 1
+            fi
+
+            local SHORT_SHA="${HEAD_SHA:0:12}"
+            local MIRROR_BRANCH="mirror/pr-${SHORT_SHA}"
+            local PR_TITLE="" PR_BODY="" STAGING_URL=""
+            PR_TITLE=$(printf '%s\n' "$PR_JSON" | jq -r '.title')
+            PR_BODY=$(printf '%s\n' "$PR_JSON" | jq -r '.body // ""')
+            STAGING_URL=$(printf '%s\n' "$PR_JSON" | jq -r '.html_url')
+
+            # 2. Idempotency check: skip if target repo already has a PR for this mirror branch
+            local EXISTING_URL=""
+            EXISTING_URL=$(GH_TOKEN="$TARGET_GH_TOKEN" gh api \
+              "repos/${TARGET_REPO}/pulls?state=all&head=${SOURCE_OWNER}:${MIRROR_BRANCH}&per_page=10" \
+              --jq '.[0].html_url // empty')
+            if [ -n "$EXISTING_URL" ]; then
+              echo "Mirrored PR already exists on ${TARGET_REPO}: ${EXISTING_URL}"
+              mark_staging_mirrored "$PR_NUMBER"
+              return 0
+            fi
+
+            # 3. Extract the latest verified audit comment from the staging PR
+            local AUDIT_COMMENT=""
+            AUDIT_COMMENT=$(GH_TOKEN="$SOURCE_GH_TOKEN" gh api --paginate \
+              "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/comments?per_page=100" \
+              --jq '[.[]
+                | select(.author_association == "OWNER" or .author_association == "COLLABORATOR" or .user.type == "Bot")
+                | select((.body // "") | (contains("📊 Token Usage & Review Stats") or contains("Post-Merge Audit")))
+              ] | last | .body // empty')
+
+            # 4. Prepare a Verified mirror branch on top of target base
+            git fetch origin "$BASE_SHA" "$HEAD_SHA"
+
+            if [ "$TARGET_BASE_SHA" = "$BASE_SHA" ]; then
+              # Fast path: target base matches upstream parent; preserve original commit & upstream PGP signature
+              git push --force origin "${HEAD_SHA}:refs/heads/${MIRROR_BRANCH}"
+              echo "Fast path: preserved original commit ${SHORT_SHA} (matches ${TARGET_REPO}:${TARGET_BASE})."
             else
-              if ! git cherry-pick "$HEAD_SHA"; then
-                if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
-                  CHERRY_STATUS="empty"
-                else
-                  CHERRY_STATUS="conflict"
+              git checkout -B "$MIRROR_BRANCH" "refs/remotes/target/${TARGET_BASE}"
+
+              local PARENTS="" PARENT_COUNT=""
+              PARENTS=$(git rev-list --parents -n 1 "$HEAD_SHA")
+              PARENT_COUNT=$(printf '%s\n' "$PARENTS" | awk '{print NF - 1}')
+
+              local CHERRY_STATUS="ok"
+              if [ "$PARENT_COUNT" -ge 2 ]; then
+                if ! git cherry-pick -m 1 "$HEAD_SHA"; then
+                  if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+                    CHERRY_STATUS="empty"
+                  else
+                    CHERRY_STATUS="conflict"
+                  fi
+                fi
+              else
+                if ! git cherry-pick "$HEAD_SHA"; then
+                  if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+                    CHERRY_STATUS="empty"
+                  else
+                    CHERRY_STATUS="conflict"
+                  fi
                 fi
               fi
+
+              if [ "$CHERRY_STATUS" = "empty" ]; then
+                git cherry-pick --abort || true
+                echo "Changes from ${SHORT_SHA} are already present in ${TARGET_REPO}:${TARGET_BASE}; skipping."
+                mark_staging_mirrored "$PR_NUMBER"
+                echo "### Mirror Skipped (Already Present)" >> "$GITHUB_STEP_SUMMARY"
+                echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
+                echo "- \`${SHORT_SHA}\` produced an empty cherry-pick on \`${TARGET_REPO}:${TARGET_BASE}\`." >> "$GITHUB_STEP_SUMMARY"
+                return 0
+              fi
+
+              if [ "$CHERRY_STATUS" = "conflict" ]; then
+                git cherry-pick --abort || true
+                echo "Cherry-pick conflict applying ${SHORT_SHA} onto ${TARGET_REPO}:${TARGET_BASE}."
+
+                local CONFLICT_LABEL="" NOTE_BODY=""
+                CONFLICT_LABEL=$(jq -nc '{name: "mirror-conflict", color: "d93f0b", description: "Cherry-pick conflict against target repository base branch"}')
+                ensure_label "$SOURCE_GH_TOKEN" "$SOURCE_REPO" "$CONFLICT_LABEL" || true
+                jq -nc '{labels: ["mirror-conflict"]}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/labels" --input - >/dev/null || true
+
+                NOTE_BODY=$(printf '⚠️ Auto-mirror to `%s:%s` skipped: `git cherry-pick` of `%s` hit a merge conflict (likely depends on an earlier unmerged upstream PR). Manual rebase needed.' \
+                  "$TARGET_REPO" "$TARGET_BASE" "$SHORT_SHA")
+                jq -nc --arg body "$NOTE_BODY" '{body: $body}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/comments" --input - >/dev/null || true
+
+                echo "### Mirror Skipped (Conflict)" >> "$GITHUB_STEP_SUMMARY"
+                echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
+                echo "- Target: \`${TARGET_REPO}:${TARGET_BASE}\` (cherry-pick conflict on \`${SHORT_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
+                return 0
+              fi
+
+              # 5. Upload lossless tree via git push, then create a GitHub-signed Verified commit via REST API
+              local TREE_SHA="" RAW_MSG="" COMMIT_MSG="" SIGNED_SHA=""
+              TREE_SHA=$(git rev-parse 'HEAD^{tree}')
+              RAW_MSG=$(git log -1 --format=%B HEAD)
+              COMMIT_MSG=$(printf '%s\n\nCherry-picked-from: bitcoin/bitcoin@%s\n' "$RAW_MSG" "$HEAD_SHA")
+
+              git push --force origin "HEAD:refs/heads/${MIRROR_BRANCH}"
+
+              SIGNED_SHA=$(jq -nc \
+                --arg message "$COMMIT_MSG" \
+                --arg tree "$TREE_SHA" \
+                --arg parent "$TARGET_BASE_SHA" \
+                '{message: $message, tree: $tree, parents: [$parent]}' \
+                | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/git/commits" --input - --jq '.sha')
+
+              if [[ ! "$SIGNED_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+                echo "Error: failed to create GitHub-signed commit (got '${SIGNED_SHA}')."
+                return 1
+              fi
+
+              jq -nc --arg sha "$SIGNED_SHA" '{sha: $sha, force: true}' \
+                | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method PATCH "repos/${SOURCE_REPO}/git/refs/heads/${MIRROR_BRANCH}" --input - >/dev/null
+              echo "Created GitHub-signed Verified commit ${SIGNED_SHA:0:12} (tree ${TREE_SHA:0:12})."
             fi
 
-            if [ "$CHERRY_STATUS" = "empty" ]; then
-              git cherry-pick --abort || true
-              echo "Changes from ${SHORT_SHA} are already present in ${TARGET_REPO}:${TARGET_BASE}; skipping."
-              echo "### Mirror Skipped (Already Present)" >> "$GITHUB_STEP_SUMMARY"
-              echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
-              echo "- \`${SHORT_SHA}\` produced an empty cherry-pick on \`${TARGET_REPO}:${TARGET_BASE}\`." >> "$GITHUB_STEP_SUMMARY"
-              exit 0
+            # 6. Open cross-repo PR on target repo via GitHub App installation token
+            local MIRROR_BODY="" CREATE_PAYLOAD="" CREATED_JSON="" MIRROR_PR_NUM="" MIRROR_PR_URL=""
+            MIRROR_BODY=$(printf '%s\n\n---\n_Mirrored from audited staging PR: %s_' "$PR_BODY" "$STAGING_URL")
+            if [ "${#MIRROR_BODY}" -gt 65000 ]; then
+              MIRROR_BODY="${MIRROR_BODY:0:64950}"$'\n\n... [body truncated]'
             fi
 
-            if [ "$CHERRY_STATUS" = "conflict" ]; then
-              git cherry-pick --abort || true
-              echo "Cherry-pick conflict applying ${SHORT_SHA} onto ${TARGET_REPO}:${TARGET_BASE}."
+            CREATE_PAYLOAD=$(jq -nc \
+              --arg title "$PR_TITLE" \
+              --arg head "${SOURCE_OWNER}:${MIRROR_BRANCH}" \
+              --arg base "$TARGET_BASE" \
+              --arg body "$MIRROR_BODY" \
+              '{title: $title, head: $head, base: $base, body: $body, maintainer_can_modify: false}')
 
-              CONFLICT_LABEL=$(jq -nc '{name: "mirror-conflict", color: "d93f0b", description: "Cherry-pick conflict against target repository base branch"}')
-              ensure_label "$SOURCE_GH_TOKEN" "$SOURCE_REPO" "$CONFLICT_LABEL" || true
-              jq -nc '{labels: ["mirror-conflict"]}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/labels" --input - >/dev/null || true
+            CREATED_JSON=$(printf '%s\n' "$CREATE_PAYLOAD" | GH_TOKEN="$TARGET_GH_TOKEN" gh api --method POST "repos/${TARGET_REPO}/pulls" --input -)
+            MIRROR_PR_NUM=$(printf '%s\n' "$CREATED_JSON" | jq -r '.number')
+            MIRROR_PR_URL=$(printf '%s\n' "$CREATED_JSON" | jq -r '.html_url')
+            echo "Created mirrored PR: ${MIRROR_PR_URL}"
 
-              NOTE_BODY=$(printf '⚠️ Auto-mirror to `%s:%s` skipped: `git cherry-pick` of `%s` hit a merge conflict (likely depends on an earlier unmerged upstream PR). Manual rebase needed.' \
-                "$TARGET_REPO" "$TARGET_BASE" "$SHORT_SHA")
-              jq -nc --arg body "$NOTE_BODY" '{body: $body}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/comments" --input - >/dev/null || true
-
-              echo "### Mirror Skipped (Conflict)" >> "$GITHUB_STEP_SUMMARY"
-              echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
-              echo "- Target: \`${TARGET_REPO}:${TARGET_BASE}\` (cherry-pick conflict on \`${SHORT_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
+            # 7. Post the AI audit comment on the mirrored PR
+            if [ -n "$AUDIT_COMMENT" ]; then
+              jq -nc --arg body "$AUDIT_COMMENT" '{body: $body}' \
+                | GH_TOKEN="$TARGET_GH_TOKEN" gh api --method POST "repos/${TARGET_REPO}/issues/${MIRROR_PR_NUM}/comments" --input - >/dev/null
+              echo "Posted audit comment to ${MIRROR_PR_URL}."
+            else
+              echo "Warning: no matching audit comment found on staging PR #${PR_NUMBER}."
             fi
 
-            # 5. Upload lossless tree via git push, then create a GitHub-signed Verified commit via REST API
-            TREE_SHA=$(git rev-parse 'HEAD^{tree}')
-            RAW_MSG=$(git log -1 --format=%B HEAD)
-            COMMIT_MSG=$(printf '%s\n\nCherry-picked-from: bitcoin/bitcoin@%s\n' "$RAW_MSG" "$HEAD_SHA")
+            # 8. Sync labels (excluding staging-only queue/mirror labels)
+            local LABELS_JSON="" LABEL_COUNT=""
+            LABELS_JSON=$(printf '%s\n' "$PR_JSON" | jq -c '[.labels[]?
+              | select((.name // "") | (type == "string") and (length > 0))
+              | select((.name | ascii_downcase) != "needs-audit")
+              | select((.name | ascii_downcase) != "mirror-conflict")
+              | select((.name | ascii_downcase) != "mirrored")
+              | {
+                  name: .name,
+                  color: (if ((.color // "") | test("^[0-9a-fA-F]{6}$")) then .color else "ededed" end),
+                  description: ((.description // "") | tostring | .[0:100])
+                }]')
 
-            git push --force origin "HEAD:refs/heads/${MIRROR_BRANCH}"
+            LABEL_COUNT=$(printf '%s\n' "$LABELS_JSON" | jq -r 'length')
+            if [ "$LABEL_COUNT" -gt 0 ]; then
+              local LABEL_OBJ="" LABEL_NAMES_JSON=""
+              while IFS= read -r LABEL_OBJ; do
+                [ -n "$LABEL_OBJ" ] || continue
+                ensure_label "$TARGET_GH_TOKEN" "$TARGET_REPO" "$LABEL_OBJ" || true
+              done < <(printf '%s\n' "$LABELS_JSON" | jq -c '.[]')
 
-            SIGNED_SHA=$(jq -nc \
-              --arg message "$COMMIT_MSG" \
-              --arg tree "$TREE_SHA" \
-              --arg parent "$TARGET_BASE_SHA" \
-              '{message: $message, tree: $tree, parents: [$parent]}' \
-              | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/git/commits" --input - --jq '.sha')
-
-            if [[ ! "$SIGNED_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
-              echo "Error: failed to create GitHub-signed commit (got '${SIGNED_SHA}')."
-              exit 1
+              LABEL_NAMES_JSON=$(printf '%s\n' "$LABELS_JSON" | jq -c '{labels: [.[].name]}')
+              printf '%s\n' "$LABEL_NAMES_JSON" \
+                | GH_TOKEN="$TARGET_GH_TOKEN" gh api --method POST "repos/${TARGET_REPO}/issues/${MIRROR_PR_NUM}/labels" --input - >/dev/null || true
             fi
 
-            jq -nc --arg sha "$SIGNED_SHA" '{sha: $sha, force: true}' \
-              | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method PATCH "repos/${SOURCE_REPO}/git/refs/heads/${MIRROR_BRANCH}" --input - >/dev/null
-            echo "Created GitHub-signed Verified commit ${SIGNED_SHA:0:12} (tree ${TREE_SHA:0:12})."
-          fi
+            # 9. Mark staging PR as mirrored
+            mark_staging_mirrored "$PR_NUMBER"
 
-          # 6. Open cross-repo PR on target repo via GitHub App installation token
-          MIRROR_BODY=$(printf '%s\n\n---\n_Mirrored from audited staging PR: %s_' "$PR_BODY" "$STAGING_URL")
-          if [ "${#MIRROR_BODY}" -gt 65000 ]; then
-            MIRROR_BODY="${MIRROR_BODY:0:64950}"$'\n\n... [body truncated]'
-          fi
+            echo "### Audited PR Mirrored" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Mirrored PR: ${MIRROR_PR_URL} (\`${MIRROR_BRANCH}\` → \`${TARGET_REPO}:${TARGET_BASE}\`)" >> "$GITHUB_STEP_SUMMARY"
+          }
 
-          CREATE_PAYLOAD=$(jq -nc \
-            --arg title "$PR_TITLE" \
-            --arg head "${SOURCE_OWNER}:${MIRROR_BRANCH}" \
-            --arg base "$TARGET_BASE" \
-            --arg body "$MIRROR_BODY" \
-            '{title: $title, head: $head, base: $base, body: $body, maintainer_can_modify: false}')
-
-          CREATED_JSON=$(printf '%s\n' "$CREATE_PAYLOAD" | GH_TOKEN="$TARGET_GH_TOKEN" gh api --method POST "repos/${TARGET_REPO}/pulls" --input -)
-          MIRROR_PR_NUM=$(printf '%s\n' "$CREATED_JSON" | jq -r '.number')
-          MIRROR_PR_URL=$(printf '%s\n' "$CREATED_JSON" | jq -r '.html_url')
-          echo "Created mirrored PR: ${MIRROR_PR_URL}"
-
-          # 7. Post the AI audit comment on the mirrored PR
-          if [ -n "$AUDIT_COMMENT" ]; then
-            jq -nc --arg body "$AUDIT_COMMENT" '{body: $body}' \
-              | GH_TOKEN="$TARGET_GH_TOKEN" gh api --method POST "repos/${TARGET_REPO}/issues/${MIRROR_PR_NUM}/comments" --input - >/dev/null
-            echo "Posted audit comment to ${MIRROR_PR_URL}."
-          else
-            echo "Warning: no matching audit comment found on staging PR #${PR_NUMBER}."
-          fi
-
-          # 8. Sync labels (excluding staging-only queue/mirror labels)
-          LABELS_JSON=$(printf '%s\n' "$PR_JSON" | jq -c '[.labels[]?
-            | select((.name // "") | (type == "string") and (length > 0))
-            | select((.name | ascii_downcase) != "needs-audit")
-            | select((.name | ascii_downcase) != "mirror-conflict")
-            | select((.name | ascii_downcase) != "mirrored")
-            | {
-                name: .name,
-                color: (if ((.color // "") | test("^[0-9a-fA-F]{6}$")) then .color else "ededed" end),
-                description: ((.description // "") | tostring | .[0:100])
-              }]')
-
-          LABEL_COUNT=$(printf '%s\n' "$LABELS_JSON" | jq -r 'length')
-          if [ "$LABEL_COUNT" -gt 0 ]; then
-            while IFS= read -r LABEL_OBJ; do
-              [ -n "$LABEL_OBJ" ] || continue
-              ensure_label "$TARGET_GH_TOKEN" "$TARGET_REPO" "$LABEL_OBJ" || true
-            done < <(printf '%s\n' "$LABELS_JSON" | jq -c '.[]')
-
-            LABEL_NAMES_JSON=$(printf '%s\n' "$LABELS_JSON" | jq -c '{labels: [.[].name]}')
-            printf '%s\n' "$LABEL_NAMES_JSON" \
-              | GH_TOKEN="$TARGET_GH_TOKEN" gh api --method POST "repos/${TARGET_REPO}/issues/${MIRROR_PR_NUM}/labels" --input - >/dev/null || true
-          fi
-
-          # 9. Mark staging PR as mirrored
-          MIRRORED_LABEL=$(jq -nc '{name: "mirrored", color: "0e8a16", description: "Audited PR mirrored to target repository"}')
-          ensure_label "$SOURCE_GH_TOKEN" "$SOURCE_REPO" "$MIRRORED_LABEL" || true
-          jq -nc '{labels: ["mirrored"]}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/labels" --input - >/dev/null || true
-
-          echo "### Audited PR Mirrored" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Mirrored PR: ${MIRROR_PR_URL} (\`${MIRROR_BRANCH}\` → \`${TARGET_REPO}:${TARGET_BASE}\`)" >> "$GITHUB_STEP_SUMMARY"
+          for NUM in $PR_NUMBERS; do
+            mirror_one_pr "$NUM"
+          done
