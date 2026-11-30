@@ -22,7 +22,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: read
+  pull-requests: write
   issues: write
 
 concurrency:
@@ -51,7 +51,7 @@ jobs:
           VAR_TARGET_REPO: ${{ vars.MIRROR_TARGET_REPO }}
           INPUT_TARGET_BASE: ${{ inputs.target_base }}
           VAR_TARGET_BASE: ${{ vars.MIRROR_TARGET_BASE }}
-          APP_ID: ${{ vars.MIRROR_APP_ID }}
+          APP_CLIENT_ID: ${{ vars.MIRROR_APP_CLIENT_ID || vars.MIRROR_APP_ID }}
         run: |
           set -euo pipefail
 
@@ -77,8 +77,8 @@ jobs:
             exit 1
           fi
 
-          if [ -z "$APP_ID" ]; then
-            echo "Error: repository variable MIRROR_APP_ID is not set."
+          if [ -z "$APP_CLIENT_ID" ]; then
+            echo "Error: set repository variable MIRROR_APP_CLIENT_ID (or MIRROR_APP_ID)."
             exit 1
           fi
 
@@ -96,7 +96,7 @@ jobs:
         id: app_token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ vars.MIRROR_APP_ID }}
+          client-id: ${{ vars.MIRROR_APP_CLIENT_ID || vars.MIRROR_APP_ID }}
           private-key: ${{ secrets.MIRROR_APP_PRIVATE_KEY }}
           owner: ${{ steps.target.outputs.owner }}
           repositories: ${{ steps.target.outputs.name }}
