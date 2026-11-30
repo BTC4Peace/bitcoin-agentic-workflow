@@ -1,42 +1,23 @@
-Experimental ground for AI reviewing Bitcoin Core merges
+# bitcoin-agentic-workflow
 
--> [Repo of the reviewer](https://github.com/BTC4Peace/bitcoin-review-bot)
+Automated **post-merge audit staging & review queue** for [`bitcoin/bitcoin`](https://github.com/bitcoin/bitcoin) merges, powered by [`BTC4Peace/bitcoin-review-bot`](https://github.com/BTC4Peace/bitcoin-review-bot).
 
-**Current implementation:**
+## How It Works
 
-GitHub Action fetches the main branch for new merges, creates a PR for each of them, keeping track via separate branches
+GitHub Actions handles merge tracking, PR isolation, branch cleanup, and optional downstream mirroring, while all AI auditing runs off-GitHub on a self-hosted machine via [`bitcoin-review-bot`](https://github.com/BTC4Peace/bitcoin-review-bot).
 
-->
+```mermaid
+flowchart LR
+    UP["bitcoin/bitcoin:master"] -->|"review-upstream-merges.yml"| PR["Isolated Review PR\nreview/base-* <- review/merge-*\n+ needs-audit label"]
+    PR -->|"polled by self-hosted bot"| BOT["bitcoin-review-bot\nBlind Dual-Model Audit\n+ Adversarial Judge"]
+    BOT -->|"posts grounded audit\nneeds-audit -> audited (+ help wanted)"| PR
+    PR -->|"cleanup-review-branches.yml"| CLN["Delete closed/orphaned\nreview/* branches"]
+    PR -.->|"optional opt-in\n(mirror-audited-pr.yml)"| MIR["Curated Fork PR\n(via GitHub App)"]
+```
 
-GitHub Action calls DeepSeek & Gemini Neon to review the PRs via an API call
+### Current Architecture
 
-Once a PR is manually reviewed by an human and closed, GitHub Action cleans off the related branches
-
-**In construction:**
-
-Moving the entire reviewing process off GitHub, on a computer/server/Pi, python-based
-
--> A GitHub action can be a basic reviewer bot with sheer prompting; even with a structural flow like [Ralph](https://github.com/willcl-ark/nix/tree/master/pkgs/ralph/agents)
-
--> But moving into a persistent local box promotes the reviewer from a static code reviewer into an evidence-backed auditor that compiles, tests, mutates, and fuzzes merges
-
-**Goal:**
-
-GitHub Action fetches the main branch for new merges, creates a PR for each of them, keeping track via separate branches
-On PR created -> send signal to the self-hosted reviewer box
-
--> LLM CLI calls + [bcore-mutation](https://github.com/brunoerg/bcore-mutation) + [bcore-mutation-plan](https://github.com/brunoerg/bcore-mutation-plan) +...
-
--> Complete PR review, audited by multiple LLMs with thorough testing
-
-**Considerations:**
-
-Review quality
-
-Use of open-source tools for testing/fuzzying
-
-Triage based on the type of merge(docs, lint, /src...)
-
-Security
-
-Be helpful and readable to the human reviewer
+1. **Merge Detection (`GitHub Actions`)** — `review-upstream-merges.yml` fetches `bitcoin/bitcoin:master`, creates an isolated review PR (`review/base-<sha>` ← `review/merge-<sha>`) for each new merge commit (up to 5 per run), copies upstream PR labels, attaches `needs-audit`, and advances `upstream-tracker`.
+2. **Off-GitHub Dual-Model Audit ([`bitcoin-review-bot`](https://github.com/BTC4Peace/bitcoin-review-bot))** — A standalone local Python reviewer polls for `needs-audit` PRs, checks out the merge in an isolated detached clone, runs two independent blind audits followed by an adversarial verification judge that checks claims directly against the codebase, posts a sanitized Markdown audit with token/latency stats, and swaps `needs-audit` → `audited` (adding `help wanted` when actionable issues are verified).
+3. **Branch Cleanup (`GitHub Actions`)** — `cleanup-review-branches.yml` deletes `review/*` branches no longer referenced by any open same-repo PR.
+4. **Optional Curated Fork Mirroring (`GitHub Actions`)** — `mirror-audited-pr.yml` can cherry-pick individual `audited` merges onto a curated downstream repository (via a scoped GitHub App token), carrying over the audit comment and labels while flagging any divergence conflicts cleanly.
