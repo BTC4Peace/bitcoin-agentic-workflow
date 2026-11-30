@@ -165,37 +165,6 @@ jobs:
               | select((.body // "") | (contains("📊 Token Usage & Review Stats") or contains("Post-Merge Audit")))
             ] | last | .body // empty')
 
-          # 4. Fetch target base branch and cherry-pick only this single merge onto it
-          git fetch origin "$BASE_SHA" "$HEAD_SHA"
-          git fetch "https://github.com/${TARGET_REPO}.git" "refs/heads/${TARGET_BASE}:refs/remotes/target/${TARGET_BASE}"
-
-          git config user.name "bitcoin-review-bot[bot]"
-          git config user.email "bitcoin-review-bot[bot]@users.noreply.github.com"
-
-          git checkout -B "$MIRROR_BRANCH" "refs/remotes/target/${TARGET_BASE}"
-
-          PARENTS=$(git rev-list --parents -n 1 "$HEAD_SHA")
-          PARENT_COUNT=$(printf '%s\n' "$PARENTS" | awk '{print NF - 1}')
-
-          CHERRY_STATUS="ok"
-          if [ "$PARENT_COUNT" -ge 2 ]; then
-            if ! git cherry-pick -m 1 "$HEAD_SHA"; then
-              if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
-                CHERRY_STATUS="empty"
-              else
-                CHERRY_STATUS="conflict"
-              fi
-            fi
-          else
-            if ! git cherry-pick "$HEAD_SHA"; then
-              if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
-                CHERRY_STATUS="empty"
-              else
-                CHERRY_STATUS="conflict"
-              fi
-            fi
-          fi
-
           ensure_label() {
             local tok="$1"
             local repo="$2"
@@ -218,35 +187,94 @@ jobs:
             fi
           }
 
-          if [ "$CHERRY_STATUS" = "empty" ]; then
-            git cherry-pick --abort || true
-            echo "Changes from ${SHORT_SHA} are already present in ${TARGET_REPO}:${TARGET_BASE}; skipping."
-            echo "### Mirror Skipped (Already Present)" >> "$GITHUB_STEP_SUMMARY"
-            echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
-            echo "- \`${SHORT_SHA}\` produced an empty cherry-pick on \`${TARGET_REPO}:${TARGET_BASE}\`." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+          # 4. Fetch target base branch and prepare a Verified mirror branch
+          git fetch origin "$BASE_SHA" "$HEAD_SHA"
+          git fetch "https://github.com/${TARGET_REPO}.git" "refs/heads/${TARGET_BASE}:refs/remotes/target/${TARGET_BASE}"
+
+          TARGET_BASE_SHA=$(git rev-parse "refs/remotes/target/${TARGET_BASE}")
+
+          if [ "$TARGET_BASE_SHA" = "$BASE_SHA" ]; then
+            # Fast path: target base matches upstream parent; preserve original commit & upstream PGP signature
+            git push --force origin "${HEAD_SHA}:refs/heads/${MIRROR_BRANCH}"
+            echo "Fast path: preserved original commit ${SHORT_SHA} (matches ${TARGET_REPO}:${TARGET_BASE})."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            git checkout -B "$MIRROR_BRANCH" "refs/remotes/target/${TARGET_BASE}"
+
+            PARENTS=$(git rev-list --parents -n 1 "$HEAD_SHA")
+            PARENT_COUNT=$(printf '%s\n' "$PARENTS" | awk '{print NF - 1}')
+
+            CHERRY_STATUS="ok"
+            if [ "$PARENT_COUNT" -ge 2 ]; then
+              if ! git cherry-pick -m 1 "$HEAD_SHA"; then
+                if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+                  CHERRY_STATUS="empty"
+                else
+                  CHERRY_STATUS="conflict"
+                fi
+              fi
+            else
+              if ! git cherry-pick "$HEAD_SHA"; then
+                if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+                  CHERRY_STATUS="empty"
+                else
+                  CHERRY_STATUS="conflict"
+                fi
+              fi
+            fi
+
+            if [ "$CHERRY_STATUS" = "empty" ]; then
+              git cherry-pick --abort || true
+              echo "Changes from ${SHORT_SHA} are already present in ${TARGET_REPO}:${TARGET_BASE}; skipping."
+              echo "### Mirror Skipped (Already Present)" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
+              echo "- \`${SHORT_SHA}\` produced an empty cherry-pick on \`${TARGET_REPO}:${TARGET_BASE}\`." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            if [ "$CHERRY_STATUS" = "conflict" ]; then
+              git cherry-pick --abort || true
+              echo "Cherry-pick conflict applying ${SHORT_SHA} onto ${TARGET_REPO}:${TARGET_BASE}."
+
+              CONFLICT_LABEL=$(jq -nc '{name: "mirror-conflict", color: "d93f0b", description: "Cherry-pick conflict against target repository base branch"}')
+              ensure_label "$SOURCE_GH_TOKEN" "$SOURCE_REPO" "$CONFLICT_LABEL" || true
+              jq -nc '{labels: ["mirror-conflict"]}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/labels" --input - >/dev/null || true
+
+              NOTE_BODY=$(printf '⚠️ Auto-mirror to `%s:%s` skipped: `git cherry-pick` of `%s` hit a merge conflict (likely depends on an earlier unmerged upstream PR). Manual rebase needed.' \
+                "$TARGET_REPO" "$TARGET_BASE" "$SHORT_SHA")
+              jq -nc --arg body "$NOTE_BODY" '{body: $body}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/comments" --input - >/dev/null || true
+
+              echo "### Mirror Skipped (Conflict)" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Target: \`${TARGET_REPO}:${TARGET_BASE}\` (cherry-pick conflict on \`${SHORT_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            # 5. Upload lossless tree via git push, then create a GitHub-signed Verified commit via REST API
+            TREE_SHA=$(git rev-parse 'HEAD^{tree}')
+            RAW_MSG=$(git log -1 --format=%B HEAD)
+            COMMIT_MSG=$(printf '%s\n\nCherry-picked-from: bitcoin/bitcoin@%s\n' "$RAW_MSG" "$HEAD_SHA")
+
+            git push --force origin "HEAD:refs/heads/${MIRROR_BRANCH}"
+
+            SIGNED_SHA=$(jq -nc \
+              --arg message "$COMMIT_MSG" \
+              --arg tree "$TREE_SHA" \
+              --arg parent "$TARGET_BASE_SHA" \
+              '{message: $message, tree: $tree, parents: [$parent]}' \
+              | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/git/commits" --input - --jq '.sha')
+
+            if [[ ! "$SIGNED_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "Error: failed to create GitHub-signed commit (got '${SIGNED_SHA}')."
+              exit 1
+            fi
+
+            jq -nc --arg sha "$SIGNED_SHA" '{sha: $sha, force: true}' \
+              | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method PATCH "repos/${SOURCE_REPO}/git/refs/heads/${MIRROR_BRANCH}" --input - >/dev/null
+            echo "Created GitHub-signed Verified commit ${SIGNED_SHA:0:12} (tree ${TREE_SHA:0:12})."
           fi
-
-          if [ "$CHERRY_STATUS" = "conflict" ]; then
-            git cherry-pick --abort || true
-            echo "Cherry-pick conflict applying ${SHORT_SHA} onto ${TARGET_REPO}:${TARGET_BASE}."
-
-            CONFLICT_LABEL=$(jq -nc '{name: "mirror-conflict", color: "d93f0b", description: "Cherry-pick conflict against target repository base branch"}')
-            ensure_label "$SOURCE_GH_TOKEN" "$SOURCE_REPO" "$CONFLICT_LABEL" || true
-            jq -nc '{labels: ["mirror-conflict"]}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/labels" --input - >/dev/null || true
-
-            NOTE_BODY=$(printf '⚠️ Auto-mirror to `%s:%s` skipped: `git cherry-pick` of `%s` hit a merge conflict (likely depends on an earlier unmerged upstream PR). Manual rebase needed.' \
-              "$TARGET_REPO" "$TARGET_BASE" "$SHORT_SHA")
-            jq -nc --arg body "$NOTE_BODY" '{body: $body}' | GH_TOKEN="$SOURCE_GH_TOKEN" gh api --method POST "repos/${SOURCE_REPO}/issues/${PR_NUMBER}/comments" --input - >/dev/null || true
-
-            echo "### Mirror Skipped (Conflict)" >> "$GITHUB_STEP_SUMMARY"
-            echo "- Staging PR: ${STAGING_URL}" >> "$GITHUB_STEP_SUMMARY"
-            echo "- Target: \`${TARGET_REPO}:${TARGET_BASE}\` (cherry-pick conflict on \`${SHORT_SHA}\`)" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-
-          # 5. Push mirror branch to this fork (untouched by cleanup-review-branches.yml)
-          git push --force origin "HEAD:refs/heads/${MIRROR_BRANCH}"
 
           # 6. Open cross-repo PR on target repo via GitHub App installation token
           MIRROR_BODY=$(printf '%s\n\n---\n_Mirrored from audited staging PR: %s_' "$PR_BODY" "$STAGING_URL")
